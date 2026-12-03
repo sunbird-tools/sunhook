@@ -336,32 +336,52 @@ __attribute__((noinline)) static int sh_util_patch_text(uintptr_t start, size_t 
   return 0;
 }
 
+// The innermost region holding addr, with its end. The dyld shared cache maps as a read-only
+// submap, so the real protection sits one level down.
+static int sh_util_region(uintptr_t addr, uintptr_t *end, vm_region_submap_short_info_data_64_t *info) {
+  mach_vm_address_t region;
+  mach_vm_size_t region_len;
+  for (natural_t depth = 0;; depth++) {
+    region = addr;
+    region_len = 0;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+    if (KERN_SUCCESS != mach_vm_region_recurse(mach_task_self(), &region, &region_len, &depth,
+                                               (vm_region_recurse_info_t)info, &count))
+      return SHADOWHOOK_ERRNO_MPROT;
+    if (!info->is_submap) break;
+  }
+  if (addr < region) return SHADOWHOOK_ERRNO_MPROT;
+  *end = (uintptr_t)(region + region_len);
+  return 0;
+}
+
+static bool sh_util_region_writable(const vm_region_submap_short_info_data_64_t *info) {
+#if defined(__x86_64__)
+  // Rosetta drops write access from anonymous pages it has translated and restores it on the next
+  // store. Changing the protection there instead leaves the page read-only for good.
+  if (!info->external_pager && (info->max_protection & VM_PROT_WRITE)) return true;
+#endif
+  return info->protection & VM_PROT_WRITE;
+}
+
 int sh_util_write_inst(uintptr_t target_addr, void *inst, size_t inst_len) {
 #if defined(__aarch64__)
   if (0 != target_addr % 4 || 0 != inst_len % 4) return SHADOWHOOK_ERRNO_WRITE_CRASH;
 #endif
 
-  // The dyld shared cache maps as a read-only submap, so the real protection sits one level down.
-  mach_vm_address_t region;
-  mach_vm_size_t region_len;
+  // An instruction run can cross into the next page, which is its own region once an earlier patch
+  // copied it. Every region it touches must agree, so one protection restores them all.
   vm_region_submap_short_info_data_64_t info;
-  for (natural_t depth = 0;; depth++) {
-    region = target_addr;
-    region_len = 0;
-    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-    if (KERN_SUCCESS != mach_vm_region_recurse(mach_task_self(), &region, &region_len, &depth,
-                                               (vm_region_recurse_info_t)&info, &count))
+  uintptr_t covered;
+  if (0 != sh_util_region(target_addr, &covered, &info)) return SHADOWHOOK_ERRNO_MPROT;
+  bool writable = sh_util_region_writable(&info);
+  while (covered < target_addr + inst_len) {
+    vm_region_submap_short_info_data_64_t next;
+    if (0 != sh_util_region(covered, &covered, &next)) return SHADOWHOOK_ERRNO_MPROT;
+    if (next.protection != info.protection || sh_util_region_writable(&next) != writable)
       return SHADOWHOOK_ERRNO_MPROT;
-    if (!info.is_submap) break;
   }
-  if (target_addr < region || region + region_len < target_addr + inst_len) return SHADOWHOOK_ERRNO_MPROT;
 
-  bool writable = info.protection & VM_PROT_WRITE;
-#if defined(__x86_64__)
-  // Rosetta drops write access from anonymous pages it has translated and restores it on the next
-  // store. Changing the protection there instead leaves the page read-only for good.
-  if (!info.external_pager && (info.max_protection & VM_PROT_WRITE)) writable = true;
-#endif
   if (writable) {
     sh_util_write_jit(target_addr, inst, inst_len);
     return 0;
