@@ -201,7 +201,9 @@ __attribute__((noinline)) static void bytesig_handler_internal(int signum, sigin
 // signal sent by kill() or raise() has to be raised again.
 static bool bytesig_is_sent(const siginfo_t *siginfo) {
 #ifdef __APPLE__
-  return siginfo->si_code >= SI_USER;
+  // macOS reports kill() and raise() with SEGV_ACCERR and no sender pid, like a real fault.
+  (void)siginfo;
+  return true;
 #else
   return siginfo->si_code <= 0;
 #endif
