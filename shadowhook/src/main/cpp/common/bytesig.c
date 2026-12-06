@@ -197,19 +197,38 @@ __attribute__((noinline)) static void bytesig_handler_internal(int signum, sigin
   SET_THREAD_SIGNAL_MASK();
 }
 
+// A fault runs its instruction again on return and crashes with the real address, so only a
+// signal sent by kill() or raise() has to be raised again.
+static bool bytesig_is_sent(const siginfo_t *siginfo) {
+#ifdef __APPLE__
+  return siginfo->si_code >= SI_USER;
+#else
+  return siginfo->si_code <= 0;
+#endif
+}
+
 // https://llvm.org/docs/CodeGenerator.html#tail-call-optimization
 // https://clang.llvm.org/docs/AttributeReference.html#disable-tail-calls
 //__attribute__((disable_tail_calls))
 static void bytesig_handler(int signum, siginfo_t *siginfo, void *context) {
   bytesig_handler_internal(signum, siginfo, context);
 
-#define CALL_PREVIOUS_SIGNAL_HANDLER(suffix)                            \
-  do {                                                                  \
-    if (__predict_true(sig->prev_action##suffix.sa_flags & SA_SIGINFO)) \
-      sig->prev_action##suffix.sa_sigaction(signum, siginfo, context);  \
-    else if (SIG_DFL != sig->prev_action##suffix.sa_handler &&          \
-             SIG_IGN != sig->prev_action##suffix.sa_handler)            \
-      sig->prev_action##suffix.sa_handler(signum);                      \
+#define CALL_PREVIOUS_SIGNAL_HANDLER(suffix)                                               \
+  do {                                                                                     \
+    if (SIG_IGN == sig->prev_action##suffix.sa_handler) break;                             \
+    if (SIG_DFL == sig->prev_action##suffix.sa_handler) {                                  \
+      /* Darwin can report SA_SIGINFO with a default disposition. */                       \
+      if (SIGSEGV == signum || SIGBUS == signum) {                                         \
+        struct sigaction##suffix default_action = {0};                                     \
+        default_action.sa_handler = SIG_DFL;                                               \
+        ((bytesig_sigaction##suffix##_t)bytesig_sigaction)(signum, &default_action, NULL); \
+        if (bytesig_is_sent(siginfo)) raise(signum);                                       \
+      }                                                                                    \
+    } else if (sig->prev_action##suffix.sa_flags & SA_SIGINFO) {                           \
+      sig->prev_action##suffix.sa_sigaction(signum, siginfo, context);                     \
+    } else {                                                                               \
+      sig->prev_action##suffix.sa_handler(signum);                                         \
+    }                                                                                      \
   } while (0)
 
   // call previous signal handler
