@@ -336,37 +336,50 @@ __attribute__((noinline)) static int sh_util_patch_text(uintptr_t start, size_t 
   return 0;
 }
 
+// The dyld shared cache maps as a read-only submap, so the real protection sits one level down.
+static bool sh_util_region(uintptr_t addr, mach_vm_address_t *region, mach_vm_size_t *region_len,
+                           vm_region_submap_short_info_data_64_t *info) {
+  for (natural_t depth = 0;; depth++) {
+    *region = addr;
+    *region_len = 0;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+    if (KERN_SUCCESS != mach_vm_region_recurse(mach_task_self(), region, region_len, &depth,
+                                               (vm_region_recurse_info_t)info, &count))
+      return false;
+    if (!info->is_submap) return true;
+  }
+}
+
 int sh_util_write_inst(uintptr_t target_addr, void *inst, size_t inst_len) {
 #if defined(__aarch64__)
   if (0 != target_addr % 4 || 0 != inst_len % 4) return SHADOWHOOK_ERRNO_WRITE_CRASH;
 #endif
 
-  // The dyld shared cache maps as a read-only submap, so the real protection sits one level down.
-  mach_vm_address_t region;
-  mach_vm_size_t region_len;
+  // A write that crosses a page can span two map entries, since patching a neighbour's page splits
+  // it off, so every entry under the write must agree.
   vm_region_submap_short_info_data_64_t info;
-  for (natural_t depth = 0;; depth++) {
-    region = target_addr;
-    region_len = 0;
-    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-    if (KERN_SUCCESS != mach_vm_region_recurse(mach_task_self(), &region, &region_len, &depth,
-                                               (vm_region_recurse_info_t)&info, &count))
-      return SHADOWHOOK_ERRNO_MPROT;
-    if (!info.is_submap) break;
-  }
-  if (target_addr < region || region + region_len < target_addr + inst_len) return SHADOWHOOK_ERRNO_MPROT;
-
-  bool writable = info.protection & VM_PROT_WRITE;
+  bool writable = true;
+  vm_prot_t prot = VM_PROT_ALL;
+  for (uintptr_t addr = target_addr; addr < target_addr + inst_len;) {
+    mach_vm_address_t region;
+    mach_vm_size_t region_len;
+    if (!sh_util_region(addr, &region, &region_len, &info) || addr < region) return SHADOWHOOK_ERRNO_MPROT;
+    bool region_writable = info.protection & VM_PROT_WRITE;
 #if defined(__x86_64__)
-  // Rosetta drops write access from anonymous pages it has translated and restores it on the next
-  // store. Changing the protection there instead leaves the page read-only for good.
-  if (!info.external_pager && (info.max_protection & VM_PROT_WRITE)) writable = true;
+    // Rosetta drops write access from anonymous pages it has translated and restores it on the next
+    // store. Changing the protection there instead leaves the page read-only for good.
+    if (!info.external_pager && (info.max_protection & VM_PROT_WRITE)) region_writable = true;
 #endif
+    writable = writable && region_writable;
+    prot &= info.protection;
+    addr = region + region_len;
+  }
+
   if (writable) {
     sh_util_write_jit(target_addr, inst, inst_len);
     return 0;
   }
-  if (!(info.protection & VM_PROT_EXECUTE)) return SHADOWHOOK_ERRNO_MPROT;
+  if (!(prot & VM_PROT_EXECUTE)) return SHADOWHOOK_ERRNO_MPROT;
 
   uintptr_t start = sh_util_page_start(target_addr);
   uintptr_t end = sh_util_page_end(target_addr + inst_len);
@@ -374,7 +387,7 @@ int sh_util_write_inst(uintptr_t target_addr, void *inst, size_t inst_len) {
   if (start <= self + 0x400 && self < end) return SHADOWHOOK_ERRNO_MPROT;
 
   sh_fixup_stop();
-  int r = sh_util_patch_text(start, end - start, target_addr, inst, inst_len, info.protection);
+  int r = sh_util_patch_text(start, end - start, target_addr, inst, inst_len, prot);
   if (0 == r) sh_util_clear_cache(target_addr, inst_len);
   sh_fixup_resume(NULL, NULL, 0);
   return r;
