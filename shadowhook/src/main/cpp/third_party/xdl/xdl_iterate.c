@@ -101,7 +101,7 @@ static int xdl_iterate_get_pathname_from_maps(uintptr_t base, char *buf, size_t 
     xdl_util_trim_ending(pathname);
 
     // found it
-    strlcpy(buf, pathname, buf_len);
+    snprintf(buf, buf_len, "%s", pathname);
     return 0;  // OK
   }
 
