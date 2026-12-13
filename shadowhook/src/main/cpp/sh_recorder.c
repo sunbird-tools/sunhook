@@ -298,7 +298,8 @@ static void sh_recorder_get_base_name_by_addr(uintptr_t addr, char *base_name, s
       str = "unknown";
     }
   }
-  strlcpy(base_name, str, base_name_sz);
+  // glibc declares strlcpy only from 2.38, and the Linux loaders link against 2.35.
+  snprintf(base_name, base_name_sz, "%s", str);
 }
 #endif
 
